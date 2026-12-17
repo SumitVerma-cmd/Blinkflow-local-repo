@@ -1,0 +1,10 @@
+{
+  "name": "BlinkFlow",
+  "description": "Privacy-first adaptive screen-wellness assistant monitoring eye blinks, approximate head orientation, and opt-in typing cadence.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
