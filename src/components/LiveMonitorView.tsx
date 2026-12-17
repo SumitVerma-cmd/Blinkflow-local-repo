@@ -1,4 +1,5 @@
 import {
+  Bell,
   Camera,
   Check,
   Clock,
@@ -12,6 +13,7 @@ import {
 import { useEffect, useState } from 'react';
 import { BlinkFlowControllerHook } from '../blinkflow/application/useBlinkFlowController';
 import {
+  BackgroundCapturePipeline,
   BehaviouralState,
   BlinkSensitivityPreset,
   BreakAction,
@@ -92,6 +94,25 @@ function formatCalibrationLabel(status: CalibrationStatus | undefined): string {
   }
 }
 
+function formatBackgroundPipelineLabel(
+  isRunning: boolean,
+  workerActive: boolean,
+  pipeline: BackgroundCapturePipeline
+): string {
+  if (!isRunning) return 'Standby';
+  const ticker = workerActive ? '30 FPS Worker' : '30 FPS Timer';
+  switch (pipeline) {
+    case 'track_processor':
+      return `${ticker} · Direct Track`;
+    case 'video_element':
+      return `${ticker} · Video Host`;
+    case 'simulation':
+      return `${ticker} · Demo`;
+    default:
+      return ticker;
+  }
+}
+
 export function LiveMonitorView({ controller }: LiveMonitorViewProps) {
   const {
     state,
@@ -99,6 +120,7 @@ export function LiveMonitorView({ controller }: LiveMonitorViewProps) {
     simulationScenario,
     blinkSensitivity,
     lastBlinkAtMs,
+    backgroundStatus,
     videoRef,
     continuousScreenSec,
     warmupProgress,
@@ -111,6 +133,8 @@ export function LiveMonitorView({ controller }: LiveMonitorViewProps) {
     setBlinkSensitivity,
     calibrateNeutralPose,
     simulateTypingBurst,
+    requestDesktopNotificationPermission,
+    setDesktopNotificationsEnabled,
   } = controller;
 
   const isRunning =
@@ -188,9 +212,18 @@ export function LiveMonitorView({ controller }: LiveMonitorViewProps) {
             {state.isDemoMode ? 'Demo Baseline' : 'Baseline'}:{' '}
             {formatCalibrationLabel(baseline?.status)}
           </span>
+          <span aria-hidden="true" className="text-[#D1D5DB]">·</span>
+          <span className={isRunning ? 'font-medium text-[#0F766E]' : 'text-[#6B7280]'}>
+            Background:{' '}
+            {formatBackgroundPipelineLabel(
+              isRunning,
+              backgroundStatus.workerTickerActive,
+              backgroundStatus.capturePipeline
+            )}
+          </span>
         </div>
 
-        <div className="flex items-center gap-6 text-sm">
+        <div className="flex flex-wrap items-center gap-4 text-sm">
           <div className="flex items-center gap-2 text-[#4B5563]">
             <Clock className="h-4 w-4 text-[#6B7280]" aria-hidden="true" />
             <span>Active Screen Time:</span>
@@ -198,6 +231,29 @@ export function LiveMonitorView({ controller }: LiveMonitorViewProps) {
               {formatDuration(continuousScreenSec)}
             </span>
           </div>
+          {backgroundStatus.notificationPermission !== 'unsupported' &&
+            !backgroundStatus.desktopNotificationsEnabled && (
+              backgroundStatus.notificationPermission === 'denied' ? (
+                <span className="text-xs text-[#B45309]">
+                  Desktop alerts blocked in browser (tab title alert active)
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (backgroundStatus.notificationPermission === 'granted') {
+                      void setDesktopNotificationsEnabled(true);
+                    } else {
+                      void requestDesktopNotificationPermission();
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#374151] border border-[#D1D5DB] bg-white rounded-lg hover:bg-[#F9FAFB] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Bell className="h-3.5 w-3.5 text-[#0F766E]" aria-hidden="true" />
+                  Enable Desktop Alerts
+                </button>
+              )
+            )}
           <button
             type="button"
             onClick={suggestManualBreak}
@@ -524,12 +580,15 @@ export function LiveMonitorView({ controller }: LiveMonitorViewProps) {
                       Revoke consent
                     </button>
                   </div>
+                  <p className="pt-1 text-[11px] leading-snug text-[#6B7280]">
+                    Browser sandbox: typing cadence tracks focused-tab keystrokes; camera and break alerts stay active across all tabs.
+                  </p>
                 </div>
               </>
             ) : (
               <div className="mt-3 space-y-3">
                 <p className="text-xs leading-relaxed text-[#6B7280]">
-                  Disabled by default. Measures inter-key intervals only—never inspects or stores characters.
+                  Disabled by default. Measures focused-tab inter-key intervals only—never inspects characters or other browser tabs.
                 </p>
                 <button
                   type="button"

@@ -12,6 +12,26 @@ export type DataOrigin = 'live' | 'demo';
 
 export type BlinkSensitivityPreset = 'sensitive' | 'balanced' | 'strict';
 
+export type BackgroundCapturePipeline =
+  | 'track_processor'
+  | 'video_element'
+  | 'simulation'
+  | 'none';
+
+export type DesktopNotificationPermission =
+  | 'default'
+  | 'granted'
+  | 'denied'
+  | 'unsupported';
+
+export interface BackgroundMonitoringStatus {
+  workerTickerActive: boolean;
+  capturePipeline: BackgroundCapturePipeline;
+  isTabHidden: boolean;
+  desktopNotificationsEnabled: boolean;
+  notificationPermission: DesktopNotificationPermission;
+}
+
 export enum SensorStatus {
   ACTIVE = 'active',
   PAUSED = 'paused',

@@ -1,12 +1,13 @@
 import { BlinkFlowConfig } from '../config';
 import {
+  BackgroundCapturePipeline,
   BlinkSensitivityPreset,
   EyeActivity,
   HeadPose,
   SensorStatus,
 } from '../models';
 import { EyeAnalyzer } from './eyeAnalyzer';
-import { FaceTracker } from './faceTracker';
+import { FaceTracker, FaceTrackingObservation } from './faceTracker';
 
 export type SimulationScenario =
   | 'normal_reading'
@@ -15,6 +16,14 @@ export type SimulationScenario =
   | 'occluded_face';
 
 export type VisionInputMode = 'webcam' | 'simulation';
+
+interface MediaStreamTrackProcessorInstance {
+  readonly readable: ReadableStream<VideoFrame>;
+}
+
+type MediaStreamTrackProcessorCtor = new (init: {
+  track: MediaStreamTrack;
+}) => MediaStreamTrackProcessorInstance;
 
 /**
  * Coordinates in-browser ephemeral webcam capture + real MediaPipe FaceLandmarker
@@ -28,9 +37,14 @@ export class VisionEngine {
   private status: SensorStatus = SensorStatus.DISABLED;
   private mode: VisionInputMode = 'webcam';
   private scenario: SimulationScenario = 'normal_reading';
+  private capturePipeline: BackgroundCapturePipeline = 'none';
   private lastError: string | null = null;
 
   private stream: MediaStream | null = null;
+  private frameReader: ReadableStreamDefaultReader<VideoFrame> | null = null;
+  private latestVideoFrame: VideoFrame | null = null;
+  private latestFrameReceivedAtMs = 0;
+  private trackProcessorActive = false;
 
   private neutralPitchDeg: number | null = null;
   private neutralYawDeg: number | null = null;
@@ -59,6 +73,10 @@ export class VisionEngine {
 
   setScenario(scenario: SimulationScenario): void {
     this.scenario = scenario;
+  }
+
+  getCapturePipeline(): BackgroundCapturePipeline {
+    return this.capturePipeline;
   }
 
   getStatus(): SensorStatus {
@@ -94,11 +112,13 @@ export class VisionEngine {
     if (this.mode === 'simulation') {
       this.releaseStream();
       this.faceTracker.dispose();
+      this.capturePipeline = 'simulation';
       this.status = SensorStatus.ACTIVE;
       return this.status;
     }
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      this.capturePipeline = 'none';
       this.status = SensorStatus.UNAVAILABLE;
       return this.status;
     }
@@ -108,11 +128,13 @@ export class VisionEngine {
         video: {
           width: { ideal: 640 },
           height: { ideal: 480 },
+          frameRate: { ideal: 30, min: 20 },
           facingMode: 'user',
         },
         audio: false,
       });
     } catch (err) {
+      this.capturePipeline = 'none';
       const name = err instanceof Error ? err.name : '';
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
         this.status = SensorStatus.PERMISSION_DENIED;
@@ -130,10 +152,12 @@ export class VisionEngine {
         this.faceTracker.getLastError() ??
         'Face landmark detector could not initialize on this browser.';
       this.releaseStream();
+      this.capturePipeline = 'none';
       this.status = SensorStatus.ERROR;
       return this.status;
     }
 
+    this.startTrackProcessor();
     this.status = SensorStatus.ACTIVE;
     return this.status;
   }
@@ -142,6 +166,7 @@ export class VisionEngine {
     this.releaseStream();
     this.faceTracker.dispose();
     this.eyeAnalyzer.reset();
+    this.capturePipeline = 'none';
     this.lastError = null;
     this.status = SensorStatus.DISABLED;
   }
@@ -233,10 +258,66 @@ export class VisionEngine {
       };
     }
 
-    const obs = this.faceTracker.trackVideoFrame(
-      videoEl,
-      typeof performance !== 'undefined' ? performance.now() : nowMs
-    );
+    let obs: FaceTrackingObservation;
+    const perfNow = typeof performance !== 'undefined' ? performance.now() : nowMs;
+
+    if (this.trackProcessorActive) {
+      const frame = this.takeLatestVideoFrame();
+      if (frame) {
+        const frameWidth = frame.displayWidth || frame.codedWidth || 0;
+        const frameHeight = frame.displayHeight || frame.codedHeight || 0;
+        try {
+          obs = this.faceTracker.trackFrameSource(
+            frame,
+            frameWidth,
+            frameHeight,
+            typeof frame.timestamp === 'number' ? `vf_${frame.timestamp}` : undefined,
+            perfNow
+          );
+        } finally {
+          try {
+            frame.close();
+          } catch {
+            // Ignore duplicate close errors
+          }
+        }
+
+        // If WebGL/driver rejects VideoFrame on this device, fall back to persistent video element cleanly
+        if (obs.status === SensorStatus.ERROR) {
+          this.stopTrackProcessor();
+          this.capturePipeline = 'video_element';
+          obs = this.faceTracker.trackVideoFrame(videoEl, perfNow);
+        }
+      } else {
+        const videoTrack = this.stream.getVideoTracks?.()[0];
+        const trackAlive = videoTrack && videoTrack.readyState === 'live';
+        const recentFrame =
+          this.latestFrameReceivedAtMs > 0 && nowMs - this.latestFrameReceivedAtMs <= 500;
+        const lastObs = this.faceTracker.getLastObservation();
+
+        if (trackAlive && recentFrame && lastObs) {
+          obs = lastObs;
+        } else if (trackAlive && this.latestFrameReceivedAtMs === 0) {
+          // Waiting briefly for first decoded VideoFrame after stream acquisition
+          obs = videoEl
+            ? this.faceTracker.trackVideoFrame(videoEl, perfNow)
+            : {
+                status: SensorStatus.ACTIVE,
+                earLeft: null,
+                earRight: null,
+                blendshapeBlinkScore: null,
+                rawPitchDeg: null,
+                rawYawDeg: null,
+                rawRollDeg: null,
+                confidence: 0,
+              };
+        } else {
+          obs = this.faceTracker.trackVideoFrame(videoEl, perfNow);
+        }
+      }
+    } else {
+      obs = this.faceTracker.trackVideoFrame(videoEl, perfNow);
+    }
 
     if (
       obs.status === SensorStatus.FACE_NOT_DETECTED ||
@@ -396,7 +477,103 @@ export class VisionEngine {
     };
   }
 
+  private startTrackProcessor(): void {
+    this.stopTrackProcessor();
+    const videoTrack = this.stream?.getVideoTracks?.()[0];
+    const ProcessorCtor = (
+      globalThis as { MediaStreamTrackProcessor?: MediaStreamTrackProcessorCtor }
+    ).MediaStreamTrackProcessor;
+
+    if (!videoTrack || typeof ProcessorCtor !== 'function') {
+      this.capturePipeline = 'video_element';
+      return;
+    }
+
+    try {
+      const processor = new ProcessorCtor({ track: videoTrack });
+      const reader = processor.readable.getReader();
+      this.frameReader = reader;
+      this.trackProcessorActive = true;
+      this.latestFrameReceivedAtMs = 0;
+      this.capturePipeline = 'track_processor';
+      void this.pumpVideoFrames(reader);
+    } catch {
+      this.trackProcessorActive = false;
+      this.frameReader = null;
+      this.capturePipeline = 'video_element';
+    }
+  }
+
+  private async pumpVideoFrames(
+    reader: ReadableStreamDefaultReader<VideoFrame>
+  ): Promise<void> {
+    try {
+      while (this.trackProcessorActive && this.frameReader === reader) {
+        const { value, done } = await reader.read();
+        if (done || !value) {
+          break;
+        }
+        if (!this.trackProcessorActive || this.frameReader !== reader) {
+          try {
+            value.close();
+          } catch {
+            // Ignore frame close errors
+          }
+          break;
+        }
+        this.closeLatestFrame();
+        this.latestVideoFrame = value;
+        this.latestFrameReceivedAtMs = Date.now();
+      }
+    } catch {
+      // Stream stopped or browser throttled/cancelled reader; clean up below
+    } finally {
+      if (this.frameReader === reader) {
+        this.trackProcessorActive = false;
+        this.frameReader = null;
+        this.closeLatestFrame();
+        if (this.stream && this.status === SensorStatus.ACTIVE && this.mode === 'webcam') {
+          this.capturePipeline = 'video_element';
+        }
+      }
+    }
+  }
+
+  private takeLatestVideoFrame(): VideoFrame | null {
+    const frame = this.latestVideoFrame;
+    this.latestVideoFrame = null;
+    return frame;
+  }
+
+  private closeLatestFrame(): void {
+    if (this.latestVideoFrame) {
+      try {
+        this.latestVideoFrame.close();
+      } catch {
+        // Ignore already-closed frame errors
+      }
+      this.latestVideoFrame = null;
+    }
+  }
+
+  private stopTrackProcessor(): void {
+    this.trackProcessorActive = false;
+    this.latestFrameReceivedAtMs = 0;
+    this.closeLatestFrame();
+    const reader = this.frameReader;
+    this.frameReader = null;
+    if (reader) {
+      void reader.cancel().catch(() => {});
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore release errors
+      }
+    }
+  }
+
   private releaseStream(): void {
+    this.stopTrackProcessor();
     if (this.stream) {
       for (const track of this.stream.getTracks()) {
         track.stop();

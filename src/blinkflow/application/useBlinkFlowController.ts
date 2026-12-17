@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AppStateSnapshot,
+  BackgroundMonitoringStatus,
   BlinkSensitivityPreset,
   BreakAction,
   BreakRecommendation,
   DataOrigin,
+  DesktopNotificationPermission,
   NotificationPreferences,
   SessionSummary,
   TelemetryRecord,
@@ -30,7 +32,9 @@ export interface BlinkFlowControllerHook {
     dataOrigin?: DataOrigin;
     recommendation: BreakRecommendation;
   }>;
-  videoRef: React.RefObject<HTMLVideoElement | null>;
+  backgroundVideoRef: React.RefObject<HTMLVideoElement | null>;
+  videoRef: React.RefCallback<HTMLVideoElement>;
+  backgroundStatus: BackgroundMonitoringStatus;
   continuousScreenSec: number;
   warmupProgress: { sampleProgress: number; timeProgress: number; overallProgress: number };
   startMonitoring: (modeOverride?: VisionInputMode) => Promise<void>;
@@ -48,6 +52,21 @@ export interface BlinkFlowControllerHook {
   updatePreferences: (next: NotificationPreferences) => Promise<void>;
   clearAllData: () => Promise<void>;
   simulateTypingBurst: () => void;
+  setDesktopNotificationsEnabled: (enabled: boolean) => Promise<void>;
+  requestDesktopNotificationPermission: () => Promise<DesktopNotificationPermission>;
+}
+
+function attachStreamToVideo(
+  videoEl: HTMLVideoElement | null,
+  stream: MediaStream | null
+): void {
+  if (!videoEl) return;
+  if (stream && videoEl.srcObject !== stream) {
+    videoEl.srcObject = stream;
+    videoEl.play().catch(() => {});
+  } else if (!stream && videoEl.srcObject !== null) {
+    videoEl.srcObject = null;
+  }
 }
 
 /**
@@ -59,7 +78,8 @@ export interface BlinkFlowControllerHook {
  */
 export function useBlinkFlowController(): BlinkFlowControllerHook {
   const controller = getSharedApplicationController();
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const backgroundVideoRef = useRef<HTMLVideoElement | null>(null);
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const [state, setState] = useState<AppStateSnapshot>(() =>
     controller.getStateSnapshot()
@@ -68,34 +88,48 @@ export function useBlinkFlowController(): BlinkFlowControllerHook {
     controller.getHistoryView()
   );
 
-  const syncVideoElement = useCallback(() => {
-    const videoEl = videoRef.current;
+  const syncVideoElements = useCallback(() => {
     const adapter = controller.getVisionAdapter();
     const stream = adapter instanceof VisionAdapter ? adapter.getStream() : null;
-    if (!videoEl) return;
-    if (stream && videoEl.srcObject !== stream) {
-      videoEl.srcObject = stream;
-      videoEl.play().catch(() => {});
-    } else if (!stream && videoEl.srcObject !== null) {
-      videoEl.srcObject = null;
-    }
+    attachStreamToVideo(backgroundVideoRef.current, stream);
+    attachStreamToVideo(previewVideoRef.current, stream);
   }, [controller]);
+
+  const videoRef = useCallback<React.RefCallback<HTMLVideoElement>>(
+    (el) => {
+      previewVideoRef.current = el;
+      if (el) {
+        const adapter = controller.getVisionAdapter();
+        const stream = adapter instanceof VisionAdapter ? adapter.getStream() : null;
+        attachStreamToVideo(el, stream);
+      }
+    },
+    [controller]
+  );
 
   useEffect(() => {
     const adapter = controller.getVisionAdapter();
     if (adapter instanceof VisionAdapter) {
-      adapter.attachVideoElementProvider(() => videoRef.current);
+      adapter.attachVideoElementProvider(() => backgroundVideoRef.current);
+    }
+
+    const handleVisibilityChange = () => {
+      controller.setTabHidden(typeof document !== 'undefined' ? document.hidden : false);
+    };
+    handleVisibilityChange();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
     }
 
     const unsubscribe = controller.subscribe((nextState, nextHistory) => {
       setState(nextState);
       setHistory(nextHistory);
-      syncVideoElement();
+      syncVideoElements();
     });
 
     setState(controller.getStateSnapshot());
     setHistory(controller.getHistoryView());
-    syncVideoElement();
+    syncVideoElements();
     void controller.hydrate();
 
     const handleCleanShutdown = () => {
@@ -106,13 +140,16 @@ export function useBlinkFlowController(): BlinkFlowControllerHook {
 
     return () => {
       unsubscribe();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
       window.removeEventListener('beforeunload', handleCleanShutdown);
       window.removeEventListener('pagehide', handleCleanShutdown);
       if (adapter instanceof VisionAdapter) {
         adapter.attachVideoElementProvider(() => null);
       }
     };
-  }, [controller, syncVideoElement]);
+  }, [controller, syncVideoElements]);
 
   const startMonitoring = useCallback(
     async (modeOverride?: VisionInputMode) => {
@@ -120,24 +157,24 @@ export function useBlinkFlowController(): BlinkFlowControllerHook {
         await controller.setVisionMode(modeOverride);
       }
       await controller.startMonitoring();
-      syncVideoElement();
+      syncVideoElements();
     },
-    [controller, syncVideoElement]
+    [controller, syncVideoElements]
   );
 
   const pauseMonitoring = useCallback(() => {
-    void controller.pauseMonitoring().then(() => syncVideoElement());
-  }, [controller, syncVideoElement]);
+    void controller.pauseMonitoring().then(() => syncVideoElements());
+  }, [controller, syncVideoElements]);
 
   const resumeMonitoring = useCallback(async () => {
     await controller.resumeMonitoring();
-    syncVideoElement();
-  }, [controller, syncVideoElement]);
+    syncVideoElements();
+  }, [controller, syncVideoElements]);
 
   const stopMonitoring = useCallback(async () => {
     await controller.stopMonitoring();
-    syncVideoElement();
-  }, [controller, syncVideoElement]);
+    syncVideoElements();
+  }, [controller, syncVideoElements]);
 
   const setTypingConsent = useCallback(
     (granted: boolean) => {
@@ -164,9 +201,9 @@ export function useBlinkFlowController(): BlinkFlowControllerHook {
   const setVisionMode = useCallback(
     async (mode: VisionInputMode) => {
       await controller.setVisionMode(mode);
-      syncVideoElement();
+      syncVideoElements();
     },
-    [controller, syncVideoElement]
+    [controller, syncVideoElements]
   );
 
   const setSimulationScenario = useCallback(
@@ -207,6 +244,22 @@ export function useBlinkFlowController(): BlinkFlowControllerHook {
     }
   }, [controller]);
 
+  const setDesktopNotificationsEnabled = useCallback(
+    async (enabled: boolean) => {
+      if (enabled && controller.getBackgroundStatus().notificationPermission === 'default') {
+        await controller.requestDesktopNotificationPermission();
+        return;
+      }
+      await controller.setDesktopNotificationsEnabled(enabled);
+    },
+    [controller]
+  );
+
+  const requestDesktopNotificationPermission = useCallback(
+    async () => controller.requestDesktopNotificationPermission(),
+    [controller]
+  );
+
   return {
     state,
     visionMode: history.visionMode,
@@ -217,7 +270,9 @@ export function useBlinkFlowController(): BlinkFlowControllerHook {
     telemetryHistory: history.telemetryHistory,
     sessionsHistory: history.sessionsHistory,
     breakHistory: history.breakHistory,
+    backgroundVideoRef,
     videoRef,
+    backgroundStatus: history.backgroundStatus,
     continuousScreenSec: history.continuousScreenSec,
     warmupProgress: history.warmupProgress,
     startMonitoring,
@@ -235,5 +290,7 @@ export function useBlinkFlowController(): BlinkFlowControllerHook {
     updatePreferences,
     clearAllData,
     simulateTypingBurst,
+    setDesktopNotificationsEnabled,
+    requestDesktopNotificationPermission,
   };
 }

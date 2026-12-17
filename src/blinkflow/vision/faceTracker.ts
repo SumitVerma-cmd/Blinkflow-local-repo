@@ -201,7 +201,7 @@ export function extractBlinkBlendshapeScore(
 
 interface MediaPipeFaceLandmarkerInstance {
   detectForVideo: (
-    video: HTMLVideoElement,
+    video: TexImageSource,
     timestampMs: number
   ) => {
     faceLandmarks?: LandmarkPoint[][];
@@ -220,7 +220,7 @@ export class FaceTracker {
   private initPromise: Promise<boolean> | null = null;
   private status: SensorStatus = SensorStatus.DISABLED;
   private lastError: string | null = null;
-  private lastVideoTimeSec = -1;
+  private lastFrameKey: number | string | null = null;
   private lastTimestampMs = 0;
   private lastObservation: FaceTrackingObservation | null = null;
 
@@ -235,6 +235,10 @@ export class FaceTracker {
 
   getLastError(): string | null {
     return this.lastError;
+  }
+
+  getLastObservation(): FaceTrackingObservation | null {
+    return this.lastObservation;
   }
 
   async initialize(): Promise<boolean> {
@@ -292,7 +296,7 @@ export class FaceTracker {
 
         this.status = SensorStatus.ACTIVE;
         this.lastError = null;
-        this.lastVideoTimeSec = -1;
+        this.lastFrameKey = null;
         this.lastObservation = null;
         return true;
       } catch (err) {
@@ -313,6 +317,31 @@ export class FaceTracker {
     videoEl: HTMLVideoElement | null,
     nowMs: number = performance.now()
   ): FaceTrackingObservation {
+    if (
+      !videoEl ||
+      videoEl.readyState < 2 ||
+      videoEl.videoWidth === 0 ||
+      videoEl.videoHeight === 0
+    ) {
+      return this.trackFrameSource(null, 0, 0, undefined, nowMs);
+    }
+
+    return this.trackFrameSource(
+      videoEl,
+      videoEl.videoWidth,
+      videoEl.videoHeight,
+      videoEl.currentTime,
+      nowMs
+    );
+  }
+
+  trackFrameSource(
+    source: TexImageSource | null,
+    width: number,
+    height: number,
+    frameKey?: number | string,
+    nowMs: number = performance.now()
+  ): FaceTrackingObservation {
     if (!this.landmarker || this.status !== SensorStatus.ACTIVE) {
       const failStatus =
         this.status === SensorStatus.DISABLED
@@ -330,12 +359,7 @@ export class FaceTracker {
       };
     }
 
-    if (
-      !videoEl ||
-      videoEl.readyState < 2 ||
-      videoEl.videoWidth === 0 ||
-      videoEl.videoHeight === 0
-    ) {
+    if (!source || width <= 0 || height <= 0) {
       return {
         status: SensorStatus.FACE_NOT_DETECTED,
         earLeft: null,
@@ -350,18 +374,19 @@ export class FaceTracker {
 
     // Avoid redundant detection calls on an identical decoded video timestamp
     if (
-      videoEl.currentTime === this.lastVideoTimeSec &&
+      frameKey !== undefined &&
+      frameKey === this.lastFrameKey &&
       this.lastObservation !== null
     ) {
       return this.lastObservation;
     }
 
     const monotonicTs = Math.max(this.lastTimestampMs + 1, Math.floor(nowMs));
-    this.lastVideoTimeSec = videoEl.currentTime;
+    this.lastFrameKey = frameKey ?? null;
     this.lastTimestampMs = monotonicTs;
 
     try {
-      const result = this.landmarker.detectForVideo(videoEl, monotonicTs);
+      const result = this.landmarker.detectForVideo(source, monotonicTs);
       const landmarks = result.faceLandmarks?.[0];
 
       if (!landmarks || landmarks.length === 0) {
@@ -379,7 +404,7 @@ export class FaceTracker {
         return missingObs;
       }
 
-      const aspectRatio = videoEl.videoWidth / videoEl.videoHeight;
+      const aspectRatio = width / height;
       const earLeft = computeEyeAspectRatio(
         landmarks,
         LEFT_EYE_INDICES,
@@ -446,7 +471,7 @@ export class FaceTracker {
     }
     this.status = SensorStatus.DISABLED;
     this.lastError = null;
-    this.lastVideoTimeSec = -1;
+    this.lastFrameKey = null;
     this.lastTimestampMs = 0;
     this.lastObservation = null;
   }

@@ -10,10 +10,13 @@ export function SettingsPrivacyView({ controller }: SettingsPrivacyViewProps) {
   const {
     state,
     preferences,
+    backgroundStatus,
     setTypingConsent,
     updatePreferences,
     resetBaseline,
     clearAllData,
+    setDesktopNotificationsEnabled,
+    requestDesktopNotificationPermission,
   } = controller;
 
   const [confirmClear, setConfirmClear] = useState(false);
@@ -89,7 +92,7 @@ export function SettingsPrivacyView({ controller }: SettingsPrivacyViewProps) {
               Keyboard Timing Cadence Consent
             </div>
             <div className="text-xs text-[#6B7280]">
-              Enables inter-keystroke timing measurement and active-typing break deferral.
+              Enables inter-keystroke timing measurement and active-typing break deferral. Browser security limits keystroke capture to this tab; vision and break alerts stay active across background tabs.
             </div>
           </div>
           <button
@@ -115,6 +118,50 @@ export function SettingsPrivacyView({ controller }: SettingsPrivacyViewProps) {
         </h2>
 
         <div className="divide-y divide-[#F3F4F6]">
+          <div className="flex flex-wrap items-center justify-between gap-4 py-3">
+            <div>
+              <div className="text-sm font-medium text-[#111827]">
+                Desktop Break Alerts (Background Tabs)
+              </div>
+              <div className="text-xs text-[#6B7280]">
+                {backgroundStatus.notificationPermission === 'granted'
+                  ? 'Show native desktop notifications alongside tab title badges when breaks fire while viewing other tabs.'
+                  : backgroundStatus.notificationPermission === 'denied'
+                    ? 'Desktop notification permission is blocked in browser site settings. Tab title break badges remain active.'
+                    : backgroundStatus.notificationPermission === 'unsupported'
+                      ? 'Native desktop notifications are unavailable in this browser. Tab title break badges remain active.'
+                      : 'Request browser notification permission to alert you when you are working in another tab.'}
+              </div>
+            </div>
+            {backgroundStatus.notificationPermission === 'granted' ? (
+              <input
+                type="checkbox"
+                aria-label="Desktop Break Alerts"
+                checked={backgroundStatus.desktopNotificationsEnabled}
+                onChange={() =>
+                  void setDesktopNotificationsEnabled(
+                    !backgroundStatus.desktopNotificationsEnabled
+                  )
+                }
+                className="h-4 w-4 accent-[#0F766E] cursor-pointer"
+              />
+            ) : backgroundStatus.notificationPermission === 'default' ? (
+              <button
+                type="button"
+                onClick={() => void requestDesktopNotificationPermission()}
+                className="px-3 py-1.5 text-xs font-semibold text-[#0F766E] border border-[#0F766E]/35 rounded-lg hover:bg-[#0F766E]/5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Allow Browser Alerts
+              </button>
+            ) : (
+              <span className="text-xs font-medium text-[#B45309] whitespace-nowrap shrink-0">
+                {backgroundStatus.notificationPermission === 'denied'
+                  ? 'Blocked in browser'
+                  : 'Unsupported'}
+              </span>
+            )}
+          </div>
+
           <label className="flex items-center justify-between gap-4 py-3 cursor-pointer">
             <div>
               <div className="text-sm font-medium text-[#111827]">

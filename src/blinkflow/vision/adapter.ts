@@ -1,5 +1,6 @@
 import { BlinkFlowConfig } from '../config';
 import {
+  BackgroundCapturePipeline,
   BlinkSensitivityPreset,
   EyeActivity,
   HeadPose,
@@ -53,6 +54,10 @@ export class VisionAdapter implements VisionAdapterProtocol {
 
   getStream(): MediaStream | null {
     return this.engine.getStream();
+  }
+
+  getCapturePipeline(): BackgroundCapturePipeline {
+    return this.engine.getCapturePipeline();
   }
 
   getMode(): VisionInputMode {

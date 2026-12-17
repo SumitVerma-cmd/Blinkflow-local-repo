@@ -9,11 +9,14 @@ import { BehaviouralAnalyzer } from '../intelligence/behaviouralAnalyzer';
 import { BreakScheduler } from '../intelligence/breakScheduler';
 import {
   AppStateSnapshot,
+  BackgroundCapturePipeline,
+  BackgroundMonitoringStatus,
   BehaviouralState,
   BlinkSensitivityPreset,
   BreakAction,
   BreakRecommendation,
   DataOrigin,
+  DesktopNotificationPermission,
   EyeActivity,
   HeadPose,
   NotificationPreferences,
@@ -28,6 +31,8 @@ import {
 } from '../models';
 import { VisionAdapter, VisionAdapterProtocol } from '../vision/adapter';
 import { SimulationScenario, VisionInputMode } from '../vision/webcamEngine';
+import { BackgroundNotifier } from './backgroundNotifier';
+import { startBackgroundTicker, TickerHandle } from './backgroundTicker';
 import {
   HttpTelemetryStorage,
   HydratedStorageState,
@@ -54,6 +59,7 @@ export interface ControllerDependencies {
   behaviouralAnalyzer?: BehaviouralAnalyzer;
   breakScheduler?: BreakScheduler;
   storage?: TelemetryStoragePort;
+  notifier?: BackgroundNotifier;
   initialPreferences?: NotificationPreferences;
   enableTimers?: boolean;
 }
@@ -77,6 +83,7 @@ export interface ControllerHistoryView {
     timeProgress: number;
     overallProgress: number;
   };
+  backgroundStatus: BackgroundMonitoringStatus;
 }
 
 export type ControllerListener = (
@@ -101,13 +108,15 @@ export class ApplicationController {
   private readonly behaviouralAnalyzer: BehaviouralAnalyzer;
   private readonly breakScheduler: BreakScheduler;
   private readonly storage: TelemetryStoragePort;
+  private readonly notifier: BackgroundNotifier;
   private readonly enableTimers: boolean;
 
   private readonly listeners = new Set<ControllerListener>();
   private commandChain: Promise<unknown> = Promise.resolve();
 
-  private visionTimer: ReturnType<typeof setInterval> | null = null;
-  private intelligenceTimer: ReturnType<typeof setInterval> | null = null;
+  private tickerHandle: TickerHandle | null = null;
+  private isTabHidden = false;
+  private desktopNotificationsEnabled = false;
 
   private sessionId: string | null = null;
   private sessionOrigin: DataOrigin = 'live';
@@ -173,6 +182,7 @@ export class ApplicationController {
         deps.initialPreferences ?? defaultNotificationPreferences()
       );
     this.storage = deps.storage ?? new HttpTelemetryStorage();
+    this.notifier = deps.notifier ?? new BackgroundNotifier();
     this.enableTimers = deps.enableTimers ?? true;
 
     const initialOrigin = this.resolveCurrentOrigin();
@@ -236,6 +246,22 @@ export class ApplicationController {
     );
   }
 
+  getBackgroundStatus(): BackgroundMonitoringStatus {
+    const adapterWithPipeline = this.visionAdapter as Partial<VisionAdapter>;
+    const capturePipeline: BackgroundCapturePipeline =
+      typeof adapterWithPipeline.getCapturePipeline === 'function'
+        ? adapterWithPipeline.getCapturePipeline()
+        : 'none';
+
+    return {
+      workerTickerActive: this.tickerHandle ? this.tickerHandle.isUsingWorker() : false,
+      capturePipeline,
+      isTabHidden: this.isTabHidden,
+      desktopNotificationsEnabled: this.desktopNotificationsEnabled,
+      notificationPermission: this.notifier.getPermissionStatus(),
+    };
+  }
+
   getHistoryView(): ControllerHistoryView {
     const adapterWithMode = this.visionAdapter as Partial<VisionAdapter>;
     const visionMode: VisionInputMode =
@@ -263,6 +289,7 @@ export class ApplicationController {
       blinkSensitivity,
       lastBlinkAtMs: this.lastBlinkAtMs,
       warmupProgress: this.getActiveBaselineManager(currentOrigin).getWarmupProgress(),
+      backgroundStatus: this.getBackgroundStatus(),
     };
   }
 
@@ -336,6 +363,10 @@ export class ApplicationController {
           if (typeof adapterWithSens.setBlinkSensitivity === 'function') {
             adapterWithSens.setBlinkSensitivity(rawSens);
           }
+        }
+
+        if (typeof s.desktopNotificationsEnabled === 'boolean') {
+          this.desktopNotificationsEnabled = s.desktopNotificationsEnabled;
         }
       }
       const origin = this.resolveCurrentOrigin();
@@ -429,6 +460,32 @@ export class ApplicationController {
       );
       this.notifyListeners();
     }
+  }
+
+  setTabHidden(hidden: boolean): void {
+    if (this.isTabHidden === hidden) return;
+    this.isTabHidden = hidden;
+    this.notifyListeners();
+  }
+
+  setDesktopNotificationsEnabled(enabled: boolean): Promise<void> {
+    this.desktopNotificationsEnabled = enabled;
+    this.notifyListeners();
+    return this.storage
+      .saveSettings({ desktopNotificationsEnabled: enabled })
+      .catch(() => {});
+  }
+
+  async requestDesktopNotificationPermission(): Promise<DesktopNotificationPermission> {
+    const permission = await this.notifier.requestPermission();
+    if (permission === 'granted') {
+      this.desktopNotificationsEnabled = true;
+      await this.storage
+        .saveSettings({ desktopNotificationsEnabled: true })
+        .catch(() => {});
+    }
+    this.notifyListeners();
+    return permission;
   }
 
   /**
@@ -670,6 +727,7 @@ export class ApplicationController {
       this.latestPose = null;
       this.latestCameraStatus = SensorStatus.DISABLED;
       this.lastBlinkAtMs = null;
+      this.notifier.clearNotificationState();
       const currentOrigin = this.resolveCurrentOrigin();
       this.sessionOrigin = currentOrigin;
 
@@ -956,6 +1014,7 @@ export class ApplicationController {
       this.stopLoops();
       this.safeStopVision();
       this.safeStopTyping();
+      this.notifier.clearNotificationState();
     }
   }
 
@@ -967,27 +1026,27 @@ export class ApplicationController {
       16,
       Math.round(1000 / this.config.vision.processingFps)
     );
-    this.visionTimer = setInterval(() => {
-      this.pollVisionOnce();
-    }, visionIntervalMs);
-
-    const intelligenceTickMs = Math.max(
+    const intelligenceIntervalMs = Math.max(
       100,
       Math.round(this.config.windows.intelligenceTickSec * 1000)
     );
-    this.intelligenceTimer = setInterval(() => {
-      this.evaluateIntelligenceTick(Date.now());
-    }, intelligenceTickMs);
+
+    this.tickerHandle = startBackgroundTicker({
+      visionIntervalMs,
+      intelligenceIntervalMs,
+      onVisionTick: () => {
+        this.pollVisionOnce();
+      },
+      onIntelligenceTick: () => {
+        this.evaluateIntelligenceTick(Date.now());
+      },
+    });
   }
 
   private stopLoops(): void {
-    if (this.visionTimer !== null) {
-      clearInterval(this.visionTimer);
-      this.visionTimer = null;
-    }
-    if (this.intelligenceTimer !== null) {
-      clearInterval(this.intelligenceTimer);
-      this.intelligenceTimer = null;
+    if (this.tickerHandle !== null) {
+      this.tickerHandle.stop();
+      this.tickerHandle = null;
     }
   }
 
@@ -1157,6 +1216,12 @@ export class ApplicationController {
         }
       }
     }
+
+    this.notifier.maybeNotifyBreak({
+      recommendation: breakDecision.recommendation,
+      isTabHidden: this.isTabHidden,
+      enabled: this.desktopNotificationsEnabled,
+    });
 
     const nextSessionStatus = this.isVisionHealthy(this.latestCameraStatus)
       ? SessionStatus.RUNNING
@@ -1402,6 +1467,11 @@ export class ApplicationController {
       ...this.state,
       ...patch,
     };
+    this.notifier.syncDocumentTitle({
+      sessionStatus: this.state.sessionStatus,
+      isDemoMode: this.state.isDemoMode,
+      breakRecommendation: this.state.breakRecommendation,
+    });
     this.notifyListeners();
   }
 

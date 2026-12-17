@@ -12,6 +12,12 @@ import {
   TypingMonitorProtocol,
 } from '../src/blinkflow/application/controller';
 import {
+  BackgroundNotifier,
+  DEFAULT_DOCUMENT_TITLE,
+  NotificationLike,
+} from '../src/blinkflow/application/backgroundNotifier';
+import { startBackgroundTicker } from '../src/blinkflow/application/backgroundTicker';
+import {
   HydratedStorageState,
   TelemetryStoragePort,
 } from '../src/blinkflow/application/storagePort';
@@ -1161,5 +1167,222 @@ describe('ApplicationController lifecycle, consent, contracts, isolation, and en
     });
     await c2.hydrate();
     assert.equal(c2.getHistoryView().blinkSensitivity, 'sensitive');
+  });
+
+  it('triggers deduplicated desktop break notifications, focuses window on click, and restores tab title', () => {
+    let title = DEFAULT_DOCUMENT_TITLE;
+    let focusCount = 0;
+    let permission: 'default' | 'granted' | 'denied' = 'granted';
+    const spawned: Array<{ title: string; body: string; closed: boolean; instance: NotificationLike }> = [];
+
+    const notifier = new BackgroundNotifier({
+      getDocumentTitle: () => title,
+      setDocumentTitle: (next) => {
+        title = next;
+      },
+      getPermission: () => permission,
+      focusWindow: () => {
+        focusCount += 1;
+      },
+      createNotification: (nTitle, nBody) => {
+        const record = {
+          title: nTitle,
+          body: nBody,
+          closed: false,
+          instance: {
+            onclick: null as (() => void) | null,
+            close: () => {
+              record.closed = true;
+            },
+          },
+        };
+        spawned.push(record);
+        return record.instance;
+      },
+    });
+
+    const breakPrompt: BreakRecommendation = {
+      timestamp: '2026-12-16T12:00:00.000Z',
+      urgency: BreakUrgency.RECOMMENDED,
+      shouldNotify: true,
+      recommendedBreakSec: 20,
+      reasonCode: 'elevated_focus_sustained',
+      message: 'Take a 20s look away.',
+      cooldownRemainingSec: 0,
+      actionState: BreakAction.PENDING,
+      confidence: 0.9,
+    };
+
+    // Visible tab -> no desktop popup
+    assert.equal(
+      notifier.maybeNotifyBreak({
+        recommendation: breakPrompt,
+        isTabHidden: false,
+        enabled: true,
+      }),
+      false
+    );
+    assert.equal(spawned.length, 0);
+
+    // Hidden tab + enabled + granted -> triggers once, deduplicates repeated ticks
+    assert.equal(
+      notifier.maybeNotifyBreak({
+        recommendation: breakPrompt,
+        isTabHidden: true,
+        enabled: true,
+      }),
+      true
+    );
+    assert.equal(
+      notifier.maybeNotifyBreak({
+        recommendation: { ...breakPrompt, timestamp: '2026-12-16T12:00:01.500Z' },
+        isTabHidden: true,
+        enabled: true,
+      }),
+      false
+    );
+    assert.equal(spawned.length, 1);
+
+    // Clicking notification focuses window and closes notification
+    spawned[0].instance.onclick?.();
+    assert.equal(focusCount, 1);
+    assert.equal(spawned[0].closed, true);
+
+    // Re-arms after shouldNotify clears
+    assert.equal(
+      notifier.maybeNotifyBreak({
+        recommendation: { ...breakPrompt, shouldNotify: false },
+        isTabHidden: true,
+        enabled: true,
+      }),
+      false
+    );
+    assert.equal(
+      notifier.maybeNotifyBreak({
+        recommendation: breakPrompt,
+        isTabHidden: true,
+        enabled: true,
+      }),
+      true
+    );
+    assert.equal(spawned.length, 2);
+
+    // Document title state synchronization
+    notifier.syncDocumentTitle({
+      sessionStatus: SessionStatus.RUNNING,
+      isDemoMode: false,
+      breakRecommendation: { ...breakPrompt, shouldNotify: false, urgency: BreakUrgency.NONE },
+    });
+    assert.equal(title, 'BlinkFlow · Monitoring');
+
+    notifier.syncDocumentTitle({
+      sessionStatus: SessionStatus.RUNNING,
+      isDemoMode: true,
+      breakRecommendation: { ...breakPrompt, shouldNotify: false, urgency: BreakUrgency.NONE },
+    });
+    assert.equal(title, 'BlinkFlow · Demo Active');
+
+    notifier.syncDocumentTitle({
+      sessionStatus: SessionStatus.PAUSED,
+      isDemoMode: false,
+      breakRecommendation: breakPrompt,
+    });
+    assert.equal(title, 'BlinkFlow · Paused');
+
+    notifier.syncDocumentTitle({
+      sessionStatus: SessionStatus.RUNNING,
+      isDemoMode: false,
+      breakRecommendation: breakPrompt,
+    });
+    assert.equal(title, '(Break Ready) BlinkFlow');
+
+    notifier.syncDocumentTitle({
+      sessionStatus: SessionStatus.RUNNING,
+      isDemoMode: false,
+      breakRecommendation: {
+        ...breakPrompt,
+        shouldNotify: false,
+        urgency: BreakUrgency.IN_BREAK,
+        cooldownRemainingSec: 18,
+      },
+    });
+    assert.equal(title, '(Break 18s) BlinkFlow');
+
+    notifier.clearNotificationState();
+    assert.equal(title, DEFAULT_DOCUMENT_TITLE);
+    assert.equal(spawned[1].closed, true);
+  });
+
+  it('stops background ticker intervals deterministically without leaks', async () => {
+    let visionTicks = 0;
+    let intelTicks = 0;
+    const handle = startBackgroundTicker({
+      visionIntervalMs: 20,
+      intelligenceIntervalMs: 100,
+      onVisionTick: () => {
+        visionTicks += 1;
+      },
+      onIntelligenceTick: () => {
+        intelTicks += 1;
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 130));
+    handle.stop();
+    const frozenVision = visionTicks;
+    const frozenIntel = intelTicks;
+    assert.ok(frozenVision >= 2);
+    assert.ok(frozenIntel >= 1);
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(visionTicks, frozenVision);
+    assert.equal(intelTicks, frozenIntel);
+  });
+
+  it('persists desktop notification toggle, updates backgroundStatus, and resets title on stop/shutdown', async () => {
+    let title = DEFAULT_DOCUMENT_TITLE;
+    const cfg = makeTestConfig();
+    const storage = new InMemoryTelemetryStorage();
+    const vision = new MockVisionAdapter();
+    const notifier = new BackgroundNotifier({
+      getDocumentTitle: () => title,
+      setDocumentTitle: (next) => {
+        title = next;
+      },
+      getPermission: () => 'granted',
+      requestPermission: async () => 'granted',
+    });
+
+    const controller = new ApplicationController(cfg, {
+      visionAdapter: vision,
+      storage,
+      notifier,
+      enableTimers: false,
+    });
+
+    controller.setTabHidden(true);
+    assert.equal(controller.getBackgroundStatus().isTabHidden, true);
+
+    await controller.setDesktopNotificationsEnabled(true);
+    assert.equal(controller.getBackgroundStatus().desktopNotificationsEnabled, true);
+    assert.equal(storage.settings.desktopNotificationsEnabled, true);
+
+    await controller.startMonitoring();
+    assert.equal(title, 'BlinkFlow · Monitoring');
+
+    await controller.stopMonitoring();
+    assert.equal(title, DEFAULT_DOCUMENT_TITLE);
+
+    // Hydrates desktopNotificationsEnabled cleanly in a new controller instance
+    const controller2 = new ApplicationController(cfg, {
+      visionAdapter: new MockVisionAdapter(),
+      storage,
+      notifier,
+      enableTimers: false,
+    });
+    await controller2.hydrate();
+    assert.equal(controller2.getBackgroundStatus().desktopNotificationsEnabled, true);
+    await controller2.shutdown();
+    assert.equal(title, DEFAULT_DOCUMENT_TITLE);
   });
 });
